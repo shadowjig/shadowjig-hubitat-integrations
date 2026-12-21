@@ -12,9 +12,17 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Modified in 2026 for Harmony-NG: replaced the Logitech XMPP transport with
- * the Harmony-NG HTTP API, adapted activity discovery and status polling, and
- * updated activity child naming. See the accompanying LICENSE and NOTICE.
+ * the Harmony-NG HTTP API and WebSocket (/ws) push events, adapted activity
+ * discovery, status polling fallback, activity key / favorite / device command
+ * controls, and activity child naming. See the accompanying LICENSE and NOTICE.
  */
+
+import groovy.json.JsonSlurper
+import groovy.transform.Field
+
+@Field static final int WS_MIN_RECONNECT_SECONDS = 5
+@Field static final int WS_MAX_RECONNECT_SECONDS = 60
+@Field static final Set VALID_KEY_ACTIONS = ["tap", "press", "hold", "release"] as Set
 
 metadata {
     definition(name: "Harmony-NG Hub Parent", namespace: "shadowjig", author: "shadowjig") {
@@ -27,10 +35,29 @@ metadata {
         attribute "currentActivity", "string"
         attribute "currentActivityId", "string"
         attribute "activityState", "string"
+        attribute "wsStatus", "string"
 
         command "startActivity", [[name: "Activity ID", type: "STRING", description: "Harmony-NG activity ID"]]
         command "stopActivity"
         command "getCurrentActivity"
+        command "pressActivityKey", [
+            [name: "Button", type: "STRING", description: "Harmony-NG key name (e.g. VolumeUp, VolumeMute, Play)"],
+            [name: "Action", type: "ENUM", constraints: ["tap", "press", "hold", "release"], description: "Key action (default: tap)"]
+        ]
+        command "sendCommand", [
+            [name: "Device ID", type: "STRING", description: "Harmony-NG device ID or name"],
+            [name: "Command", type: "STRING", description: "Command name on the device"]
+        ]
+        command "favorite", [[name: "Label", type: "STRING", description: "Favorite button label in the running activity"]]
+        command "volumeUp"
+        command "volumeDown"
+        command "mute"
+        command "channelUp"
+        command "channelDown"
+        command "previousChannel"
+        command "play"
+        command "pause"
+        command "stop"
     }
 
     preferences {
@@ -38,7 +65,9 @@ metadata {
         input name: "hubPort", type: "text", title: "Harmony-NG HTTP port", defaultValue: "8089", required: true
         input name: "accessToken", type: "password", title: "Personal access token (leave blank if authentication is off)", required: false
         input name: "defaultActivity", type: "enum", title: "Activity started by turning on the parent switch", options: activityOptions(), required: false
-        input name: "pollSeconds", type: "enum", title: "Status check interval", options: ["30": "30 seconds", "60": "1 minute", "120": "2 minutes", "300": "5 minutes"], defaultValue: "30"
+        input name: "remoteSlot", type: "enum", title: "Remote slot for activity keys and favorites", options: ["1": "Slot 1", "2": "Slot 2", "3": "Slot 3", "4": "Slot 4", "5": "Slot 5", "6": "Slot 6"], defaultValue: "1", required: true
+        input name: "useWebSocket", type: "bool", title: "Use WebSocket (/ws) for instant updates (falls back to polling)", defaultValue: true
+        input name: "pollSeconds", type: "enum", title: "Status check / keepalive interval", options: ["30": "30 seconds", "60": "1 minute", "120": "2 minutes", "300": "5 minutes"], defaultValue: "30"
         input name: "debugLogging", type: "bool", title: "Enable debug logging", defaultValue: false
     }
 }
@@ -46,6 +75,7 @@ metadata {
 void installed() {
     sendEvent(name: "presence", value: "not present")
     sendEvent(name: "switch", value: "off")
+    sendEvent(name: "wsStatus", value: "disconnected")
     updated()
 }
 
@@ -59,6 +89,7 @@ void initialize() {
 
 void updated() {
     unschedule()
+    disconnectWebSocket()
     if (!hubIp?.toString()?.trim()) {
         log.warn "${device.displayName}: enter the Harmony-NG Hub LAN IP and save preferences"
         return
@@ -70,21 +101,32 @@ void updated() {
         return
     }
     refresh()
+    if (isWebSocketEnabled()) {
+        state.wsReconnectDelay = WS_MIN_RECONNECT_SECONDS
+        connectWebSocket()
+    } else {
+        publishIfChanged(device, "wsStatus", "disabled")
+    }
     schedulePoll()
 }
 
 void uninstalled() {
     unschedule()
+    disconnectWebSocket()
 }
 
 private void schedulePoll() {
     int seconds = (pollSeconds ?: "30").toString().toInteger()
-    runIn(seconds, "poll")
+    runIn(seconds, "poll", [overwrite: true])
 }
 
 void poll() {
     try {
-        refreshStatus()
+        if (isWebSocketEnabled() && isWebSocketConnected()) {
+            sendWsMessage([action: "ping", msgId: nextMsgId()])
+        } else {
+            refreshStatus()
+        }
     } finally {
         schedulePoll()
     }
@@ -166,10 +208,152 @@ private boolean applyStatus(String activityId, Object rawState, Object queued) {
     }
 
     if (debugLogging) log.debug "${device.displayName}: activity=${id}, state=${statusName}, queued=${queued}"
-    if (status == 1 || status == 3 || (queued != null && queued.toString() != "-1")) {
-        runIn(5, "refreshStatus")
+    if (!isWebSocketConnected() && (status == 1 || status == 3 || (queued != null && queued.toString() != "-1"))) {
+        runIn(5, "refreshStatus", [overwrite: true])
     }
     return true
+}
+
+void connectWebSocket() {
+    if (!isWebSocketEnabled()) {
+        publishIfChanged(device, "wsStatus", "disabled")
+        return
+    }
+    if (!hubIp?.toString()?.trim()) return
+    try {
+        parsedHubPort()
+    } catch (IllegalArgumentException e) {
+        log.warn "${device.displayName}: ${e.message}"
+        return
+    }
+    state.wsClosing = false
+    String url = wsUrl()
+    if (debugLogging) log.debug "${device.displayName}: connecting WebSocket ${url}"
+    try {
+        Map opts = [pingInterval: 30]
+        Map hdrs = authHeaders()
+        if (hdrs) opts.headers = hdrs
+        interfaces.webSocket.connect(url, opts)
+    } catch (Exception e) {
+        log.warn "${device.displayName}: WebSocket connect failed: ${e.message}"
+        publishIfChanged(device, "wsStatus", "disconnected")
+        scheduleWsReconnect()
+    }
+}
+
+private void disconnectWebSocket() {
+    state.wsClosing = true
+    state.wsConnected = false
+    unschedule("connectWebSocket")
+    try {
+        interfaces.webSocket.close()
+    } catch (Exception ignored) {
+        // Socket may not be open yet.
+    }
+    publishIfChanged(device, "wsStatus", isWebSocketEnabled() ? "disconnected" : "disabled")
+}
+
+void webSocketStatus(String status) {
+    if (debugLogging) log.debug "${device.displayName}: WebSocket status: ${status}"
+    if (status?.startsWith("status: open")) {
+        state.wsConnected = true
+        state.wsClosing = false
+        state.wsReconnectDelay = WS_MIN_RECONNECT_SECONDS
+        unschedule("connectWebSocket")
+        publishIfChanged(device, "wsStatus", "connected")
+        publishIfChanged(device, "presence", "present")
+        return
+    }
+    if (status?.startsWith("status: closing") || status?.startsWith("failure:")) {
+        boolean intentional = (state.wsClosing == true)
+        state.wsConnected = false
+        publishIfChanged(device, "wsStatus", isWebSocketEnabled() ? "disconnected" : "disabled")
+        if (status.startsWith("failure:")) {
+            log.warn "${device.displayName}: WebSocket error: ${status}"
+        }
+        if (!intentional && isWebSocketEnabled()) {
+            scheduleWsReconnect()
+        }
+    }
+}
+
+private void scheduleWsReconnect() {
+    if (!isWebSocketEnabled()) return
+    int delay = (state.wsReconnectDelay ?: WS_MIN_RECONNECT_SECONDS) as int
+    delay = Math.min(Math.max(delay, WS_MIN_RECONNECT_SECONDS), WS_MAX_RECONNECT_SECONDS)
+    state.wsReconnectDelay = Math.min(delay * 2, WS_MAX_RECONNECT_SECONDS)
+    if (debugLogging) log.debug "${device.displayName}: reconnecting WebSocket in ${delay}s"
+    runIn(delay, "connectWebSocket", [overwrite: true])
+}
+
+void parse(String message) {
+    if (!message) return
+    Object parsed
+    try {
+        parsed = new JsonSlurper().parseText(message)
+    } catch (Exception e) {
+        if (debugLogging) log.debug "${device.displayName}: ignored non-JSON WebSocket message: ${e.message}"
+        return
+    }
+    if (!(parsed instanceof Map)) return
+    Map msg = parsed as Map
+    String type = msg.type?.toString()
+    switch (type) {
+        case "snapshot":
+            if (msg.activity_state instanceof Map) {
+                Map st = msg.activity_state as Map
+                applyStatus(st.activity?.toString(), st.state, st.queued)
+            }
+            break
+        case "activity_state":
+            applyStatus(msg.activity?.toString(), msg.state, msg.queued)
+            break
+        case "config_changed":
+            if (debugLogging) log.debug "${device.displayName}: config_changed received, scheduling refresh"
+            runIn(2, "refresh", [overwrite: true])
+            break
+        case "pong":
+            publishIfChanged(device, "presence", "present")
+            if (debugLogging) log.debug "${device.displayName}: pong (activity=${msg.activity}, state=${msg.state})"
+            break
+        case "ack":
+            if (msg.ok == false) {
+                log.warn "${device.displayName}: WebSocket ${msg.action} failed (${msg.code}): ${msg.error}"
+            } else if (debugLogging) {
+                log.debug "${device.displayName}: WebSocket ${msg.action} ack ok"
+            }
+            break
+        default:
+            if (debugLogging) log.debug "${device.displayName}: ignored WebSocket message type '${type}'"
+            break
+    }
+}
+
+private void sendWsMessage(Map payload) {
+    try {
+        interfaces.webSocket.sendMessage(groovy.json.JsonOutput.toJson(payload))
+    } catch (Exception e) {
+        if (debugLogging) log.debug "${device.displayName}: WebSocket send failed: ${e.message}"
+        state.wsConnected = false
+        publishIfChanged(device, "wsStatus", isWebSocketEnabled() ? "disconnected" : "disabled")
+        scheduleWsReconnect()
+        refreshStatus()
+    }
+}
+
+private int nextMsgId() {
+    int id = ((state.wsMsgId ?: 0) as int) + 1
+    if (id > 1000000) id = 1
+    state.wsMsgId = id
+    return id
+}
+
+private boolean isWebSocketEnabled() {
+    return (useWebSocket == null) ? true : (useWebSocket as boolean)
+}
+
+private boolean isWebSocketConnected() {
+    return isWebSocketEnabled() && (state.wsConnected == true)
 }
 
 private void publishIfChanged(Object target, String attribute, String value) {
@@ -235,6 +419,75 @@ void stopActivity() {
     sendActivityCommand("/api/activity-stop", [:])
 }
 
+void volumeUp() {
+    pressActivityKey("VolumeUp")
+}
+
+void volumeDown() {
+    pressActivityKey("VolumeDown")
+}
+
+void mute() {
+    pressActivityKey("VolumeMute")
+}
+
+void channelUp() {
+    pressActivityKey("ChannelUp")
+}
+
+void channelDown() {
+    pressActivityKey("ChannelDown")
+}
+
+void previousChannel() {
+    pressActivityKey("PrevChannel")
+}
+
+void play() {
+    pressActivityKey("Play")
+}
+
+void pause() {
+    pressActivityKey("Pause")
+}
+
+void stop() {
+    pressActivityKey("Stop")
+}
+
+void pressActivityKey(String button, String action = "tap") {
+    String key = button?.trim()
+    if (!key) {
+        log.warn "${device.displayName}: button name is required"
+        return
+    }
+    String act = action?.trim()?.toLowerCase() ?: "tap"
+    if (!VALID_KEY_ACTIONS.contains(act)) {
+        log.warn "${device.displayName}: unsupported key action '${action}' (use tap, press, hold, or release)"
+        return
+    }
+    sendHubPost("/api/activity-key", [slot: parsedRemoteSlot(), button: key, action: act])
+}
+
+void favorite(String label) {
+    String fav = label?.trim()
+    if (!fav) {
+        log.warn "${device.displayName}: favorite label is required"
+        return
+    }
+    sendHubPost("/api/favorite", [slot: parsedRemoteSlot(), label: fav])
+}
+
+void sendCommand(String deviceId, String command) {
+    String dev = deviceId?.trim()
+    String cmd = command?.trim()
+    if (!dev || !cmd) {
+        log.warn "${device.displayName}: device ID and command name are required"
+        return
+    }
+    sendHubPost("/api/ir-send", [deviceId: dev, command: cmd, action: "tap"])
+}
+
 void componentOn(Object child) {
     String id = childActivityId(child)
     if (id == "-1") stopActivity()
@@ -258,20 +511,28 @@ void componentRefresh(Object child) {
 }
 
 private void sendActivityCommand(String path, Map body) {
+    if (sendHubPost(path, body) && !isWebSocketConnected()) {
+        runIn(2, "refreshStatus", [overwrite: true])
+    }
+}
+
+private boolean sendHubPost(String path, Map body) {
     if (!hubIp?.toString()?.trim()) {
         log.warn "${device.displayName}: configure the Harmony-NG Hub LAN IP first"
-        return
+        return false
     }
     try {
         httpPostJson([uri: baseUrl() + path, headers: authHeaders(), body: body, timeout: 10]) { response ->
-            if (response.data?.success != true) {
-                throw new IllegalStateException("Harmony-NG did not accept the activity command (HTTP ${response.status})")
+            if (response.data?.success != true && response.data?.ok != true) {
+                String reason = response.data?.error ?: "HTTP ${response.status}"
+                throw new IllegalStateException("Harmony-NG refused ${path} (${reason})")
             }
-            if (debugLogging) log.debug "${device.displayName}: ${path} accepted (${response.data?.state})"
+            if (debugLogging) log.debug "${device.displayName}: ${path} accepted"
         }
-        runIn(2, "refreshStatus")
+        return true
     } catch (Exception e) {
         log.warn "${device.displayName}: ${path} failed: ${e.message}"
+        return false
     }
 }
 
@@ -299,6 +560,19 @@ private Map authHeaders() {
 
 private String baseUrl() {
     return "http://${hubIp.toString().trim()}:${parsedHubPort()}"
+}
+
+private String wsUrl() {
+    return "ws://${hubIp.toString().trim()}:${parsedHubPort()}/ws"
+}
+
+private int parsedRemoteSlot() {
+    try {
+        int slot = (remoteSlot ?: "1").toString().toInteger()
+        if (slot >= 1 && slot <= 6) return slot
+    } catch (Exception ignored) {
+    }
+    return 1
 }
 
 private int parsedHubPort() {

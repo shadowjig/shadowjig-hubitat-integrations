@@ -5,7 +5,7 @@ As such a Hubitat integration was missing, so I created this integration.
 
 This Hubitat parent driver connects to a Harmony-NG Hub (github link above) activities and creates a **Generic Component Switch** child for each activity. Turn a child on to start the activity. Turn the active child off, or turn the parent off, to power everything off. Turning an inactive child off will not stop the currently running activity. **Refresh** also updates the names and labels of existing activity children, including children whose labels were changed manually in Hubitat, without replacing their devices.
 
-The driver polls the Hub for status (30 seconds by default), so changes made with the handheld remote or Harmony-NG web UI also appear in Hubitat. It uses the Harmony-NG Hub's HTTP API on port 8089; it does not connect to the handheld remote's USB Ethernet address or to the stock Logitech WebSocket service.
+The driver connects to the Harmony-NG Hub's `/ws` WebSocket on port `8089` by default for instant activity updates (and automatically refreshes when `config_changed` arrives), with exponential-backoff reconnect and HTTP polling fallback if the socket disconnects or **Use WebSocket** is turned off. It authenticates using an `Authorization: Bearer` header when a token is configured — it does not put the token in the URL, and it does not connect to the handheld remote's USB Ethernet address or the stock Logitech WebSocket service.
 
 ## Install with Hubitat Package Manager
 In HPM, Search for Harmony-NG from shadowjig in Hubitat Package Manager and install it.
@@ -24,13 +24,18 @@ In HPM, Search for Harmony-NG from shadowjig in Hubitat Package Manager and inst
    contents of `harmony-ng-hub-parent.groovy`, then save.
 2. Follow **Configure the driver** above.
 
-You can also call the parent device's `startActivity` custom command with an activity ID, or its `stopActivity` command.
+You can also call these commands on the parent device (all over Harmony-NG's native port `8089` API — no Logitech-compatible port `8088` needed):
+
+- **Activities:** `startActivity(activityId)`, `stopActivity()`, `getCurrentActivity()`
+- **Activity keys** (uses the configured **Remote slot**, default `1`): `pressActivityKey(button, action)`, plus shortcuts `volumeUp()`, `volumeDown()`, `mute()` (`VolumeMute`), `channelUp()`, `channelDown()`, `previousChannel()` (`PrevChannel`), `play()`, `pause()`, `stop()`
+- **Favorites:** `favorite(label)` (runs the running activity's favorite on the configured slot)
+- **Device commands:** `sendCommand(deviceId, command)` (via `POST /api/ir-send`)
 
 ## Existing Logitech Harmony parent device
 
 The driver uses the same `<parent device ID>-<activity ID>` child identifiers as Dan Ogorchock's Logitech Harmony parent driver. If you change an existing parent device's type to **Harmony-NG Hub Parent**, its existing activity child devices can remain associated with the parent. Update the Hub IP, token and default activity, then click Refresh. The old **PowerOff** child (if present) still powers off when turned on. Back up the Hubitat hub before changing the type of an existing device; creating a fresh parent is simpler when preserving existing automation device references is unnecessary.
 
-The driver does not delete activity children when an activity disappears from Harmony-NG. This preserves Rule Machine and dashboard references; remove stale children manually if needed. It does not implement the stock driver's volume, channel, button or IR command controls.
+The driver does not delete activity children when an activity disappears from Harmony-NG. This preserves Rule Machine and dashboard references; remove stale children manually if needed.
 
 ## Troubleshooting
 
@@ -46,7 +51,7 @@ This driver is based in part on
 The Harmony-NG adaptation in 2026 replaced the Logitech XMPP connection with
 Harmony-NG's HTTP API and adapted activity discovery, status polling, and
 child naming. The Harmony-NG endpoints are documented in
-[Harmony-NG's API reference](https://github.com/iranl/harmony-ng/blob/main/docs/API.md).
+[Harmony-NG's API reference](https://github.com/Harmony-NG/harmony-ng/blob/main/docs/API.md).
 
 Distribute `harmony-ng-hub-parent.groovy` with `LICENSE` and `NOTICE`. Keep
 the source header and the notices identifying the original and the changes
