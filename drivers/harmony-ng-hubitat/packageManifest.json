@@ -1,11 +1,11 @@
 {
   "packageName": "Harmony-NG Hub Parent",
   "author": "shadowjig",
-  "version": "1.0.0",
-  "dateReleased": "2026-12-20",
+  "version": "1.1.0",
+  "dateReleased": "2026-12-21",
   "documentationLink": "https://github.com/shadowjig/shadowjig-hubitat-integrations/blob/main/drivers/harmony-ng-hubitat/README.md",
   "licenseFile": "https://raw.githubusercontent.com/shadowjig/shadowjig-hubitat-integrations/main/drivers/harmony-ng-hubitat/LICENSE",
-  "releaseNotes": "Initial HPM release. Discover Harmony-NG activities and control them through Hubitat child switches. The HTTP port uses a text preference to avoid locale-based commas. Derived in part from Dan G Ogorchock's Apache-2.0 Logitech Harmony Hub Parent driver; see NOTICE.",
+  "releaseNotes": "Add WebSocket (/ws) push updates with Bearer auth header, exponential-backoff reconnect, config_changed refresh, and HTTP polling fallback. Add native port 8089 activity key, favorite, media/volume/channel, and sendCommand controls. Update API reference link to Harmony-NG/harmony-ng.",
   "drivers": [
     {
       "id": "7fea1d4e-8e50-4aa5-b926-1f0eecd12fa5",
